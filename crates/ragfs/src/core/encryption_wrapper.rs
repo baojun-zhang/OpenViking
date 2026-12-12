@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::{stream, FutureExt, StreamExt};
-use lz4_flex::frame::{FrameDecoder, FrameEncoder};
+use lz4::{BlockMode, BlockSize, ContentChecksum, Decoder, EncoderBuilder};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
@@ -176,9 +176,22 @@ impl EncryptionWrappedFS {
         if Self::should_skip_compress(path) {
             return Ok(None);
         }
-        let mut encoder = FrameEncoder::new(Vec::new());
+        let block_size = match data.len() {
+            0..=65536 => BlockSize::Max64KB,
+            65537..=262144 => BlockSize::Max256KB,
+            262145..=1048576 => BlockSize::Max1MB,
+            _ => BlockSize::Max4MB,
+        };
+        let mut encoder = EncoderBuilder::new()
+            .block_size(block_size)
+            .block_mode(BlockMode::Independent)
+            .checksum(ContentChecksum::NoChecksum)
+            .block_checksum(lz4::liblz4::BlockChecksum::NoBlockChecksum)
+            .build(Vec::new())
+            .map_err(|err| Error::internal(format!("LZ4 compression failed: {err}")))?;
         encoder.write_all(data).map_err(|err| Error::internal(format!("LZ4 compression failed: {err}")))?;
-        let compressed = encoder.finish().map_err(|err| Error::internal(format!("LZ4 compression failed: {err}")))?;
+        let (compressed, result) = encoder.finish();
+        result.map_err(|err| Error::internal(format!("LZ4 compression failed: {err}")))?;
         Ok((compressed.len() < data.len()).then_some(compressed))
     }
 
@@ -194,7 +207,10 @@ impl EncryptionWrappedFS {
                 }
                 let mut decoded = Vec::new();
                 // ponytail: frame errors return original bytes; format metadata is needed to distinguish corruption.
-                if FrameDecoder::new(Lz4FrameBytes(&plaintext)).read_to_end(&mut decoded).is_err() {
+                if Decoder::new(Lz4FrameBytes(&plaintext)).and_then(|mut decoder| {
+                    decoder.read_to_end(&mut decoded)?;
+                    decoder.finish().1
+                }).is_err() {
                     return Ok(plaintext);
                 }
                 Ok(decoded)
@@ -827,6 +843,40 @@ mod tests {
 
     fn ctx(account: &str) -> Arc<FsContextInner> {
         Arc::new(FsContextInner::new(account))
+    }
+
+    /// Verify frame block sizes at plaintext length boundaries and lossless decoding.
+    #[test]
+    fn compression_selects_frame_block_size() {
+        for (size, block_id) in [
+            (64 * 1024, 4), (64 * 1024 + 1, 5),
+            (256 * 1024, 5), (256 * 1024 + 1, 6),
+            (512 * 1024, 6), (1024 * 1024, 6), (1024 * 1024 + 1, 7),
+        ] {
+            let data = vec![b'x'; size];
+            let frame = EncryptionWrappedFS::compress_content("note.md", &data).unwrap().unwrap();
+            assert_eq!((frame[5] >> 4) & 7, block_id, "plaintext size {size}");
+            let mut decoded = Vec::new();
+            Decoder::new(frame.as_slice()).unwrap().read_to_end(&mut decoded).unwrap();
+            assert_eq!(decoded, data);
+        }
+    }
+
+    /// Verify an encrypted frame written by lz4_flex still yields its original bytes.
+    #[test]
+    fn compression_reads_legacy_frame() {
+        let frame = [
+            4, 34, 77, 24, 96, 64, 130, 24, 0, 0, 0, 223, 108, 101, 103, 97, 99, 121,
+            32, 102, 114, 97, 109, 101, 10, 13, 0, 1, 96, 102, 114, 97, 109, 101, 10, 0, 0, 0, 0,
+        ];
+        let key = [9; 32];
+        let enc_key = crypto::aes_gcm_encrypt(&key, &[0; 12], &key).unwrap();
+        let ct = crypto::aes_gcm_encrypt(&key, &[0; 12], &frame).unwrap();
+        let raw = crypto::build_envelope(crypto::PROVIDER_LOCAL, &enc_key, &[0; 12], &[0; 12], &ct);
+        assert_eq!(
+            EncryptionWrappedFS::decrypt_content("old.md", "t", &key, raw).unwrap(),
+            b"legacy frame\nlegacy frame\nlegacy frame\n",
+        );
     }
 
     /// Check compression eligibility for paths and bytes, returning no value.
