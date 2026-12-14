@@ -36,6 +36,8 @@ use super::types::{
 const SYSTEM_ACCOUNT_ID: &str = "_system";
 const TEMP_ROOT_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const TEMP_ROOT_CACHE_CAP: usize = 1024;
+const SNAPPY_FRAME_MAGIC: &[u8] = b"\xff\x06\x00\x00sNaPpY";
+const SNAPPY_CHUNK_SIZE: usize = 65536;
 
 /// A `FileSystem` wrapper that applies envelope encryption to file content.
 pub struct EncryptionWrappedFS {
@@ -133,12 +135,128 @@ impl EncryptionWrappedFS {
         crypto::aes_gcm_decrypt(&file_key, data_iv, ct)
     }
 
-    /// Decode `data` for `path` and `account_id` with `account_key`, returning readable bytes.
+    /// Check `path` without I/O, returning whether compression should be skipped.
+    fn should_skip_compress(path: &str) -> bool {
+        let ext = std::path::Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        if ["lz4", "zst", "zstd", "snappy", "sz", "cab", "deb", "rpm", "gzip", "bzip2"]
+            .iter().any(|skip| ext.eq_ignore_ascii_case(skip))
+        {
+            return true;
+        }
+        mime_guess::from_ext(ext).iter().any(|mime| {
+            matches!(mime.type_().as_str(), "image" | "audio" | "video")
+                || matches!(
+                    mime.essence_str(),
+                    "application/zip" | "application/gzip" | "application/x-gzip"
+                        | "application/x-bzip2" | "application/x-7z-compressed"
+                        | "application/x-rar-compressed" | "application/x-xz"
+                        | "application/x-tar" | "application/x-compressed"
+                )
+        })
+    }
+
+    /// Compress eligible `data` for `path`, returning an official frame only when it saves bytes.
+    fn compress_content(path: &str, data: &[u8]) -> Result<Option<Vec<u8>>> {
+        if Self::should_skip_compress(path) {
+            return Ok(None);
+        }
+        let mut frame = SNAPPY_FRAME_MAGIC.to_vec();
+        for chunk in data.chunks(SNAPPY_CHUNK_SIZE) {
+            // SAFETY: the bounded input length is valid for Snappy's allocation bound.
+            let mut size = unsafe { snappy_src::snappy_max_compressed_length(chunk.len()) };
+            let mut compressed = vec![0u8; size];
+            // SAFETY: both slices remain live and output has the native maximum capacity.
+            let status = unsafe {
+                snappy_src::snappy_compress(
+                    chunk.as_ptr().cast(), chunk.len(), compressed.as_mut_ptr().cast(), &mut size,
+                )
+            };
+            if status != snappy_src::snappy_status_SNAPPY_OK || size > compressed.len() {
+                return Err(Error::internal("Snappy compression failed"));
+            }
+            compressed.truncate(size);
+            let (kind, body) = if compressed.len() < chunk.len() {
+                (0u8, compressed.as_slice())
+            } else {
+                (1u8, chunk)
+            };
+            let size = (body.len() + 4) as u32;
+            frame.push(kind);
+            frame.extend_from_slice(&size.to_le_bytes()[..3]);
+            let crc = crc32c::crc32c(chunk).rotate_right(15).wrapping_add(0xa282ead8);
+            frame.extend_from_slice(&crc.to_le_bytes());
+            frame.extend_from_slice(body);
+        }
+        Ok((frame.len() < data.len()).then_some(frame))
+    }
+
+    /// Decode official framed `data`, returning bytes or `None` for malformed frames.
+    fn decompress_content(data: &[u8]) -> Option<Vec<u8>> {
+        let mut remaining = data.strip_prefix(SNAPPY_FRAME_MAGIC)?;
+        let mut decoded = Vec::new();
+        while !remaining.is_empty() {
+            let header = remaining.get(..4)?;
+            let size = usize::from(header[1])
+                | (usize::from(header[2]) << 8) | (usize::from(header[3]) << 16);
+            let chunk = remaining.get(4..4 + size)?;
+            remaining = remaining.get(4 + size..)?;
+            match header[0] {
+                0 | 1 => {
+                    let crc = u32::from_le_bytes(chunk.get(..4)?.try_into().ok()?);
+                    let body = chunk.get(4..)?;
+                    let output = if header[0] == 0 {
+                        let mut size = 0;
+                        // SAFETY: Snappy only reads the live input slice and writes its length.
+                        let status = unsafe {
+                            snappy_src::snappy_uncompressed_length(body.as_ptr().cast(), body.len(), &mut size)
+                        };
+                        if status != snappy_src::snappy_status_SNAPPY_OK || size > SNAPPY_CHUNK_SIZE {
+                            return None;
+                        }
+                        let mut output = vec![0u8; size];
+                        // SAFETY: output has the validated decoded capacity and input remains live.
+                        let status = unsafe {
+                            snappy_src::snappy_uncompress(
+                                body.as_ptr().cast(), body.len(), output.as_mut_ptr().cast(), &mut size,
+                            )
+                        };
+                        if status != snappy_src::snappy_status_SNAPPY_OK || size != output.len() {
+                            return None;
+                        }
+                        output
+                    } else {
+                        if body.len() > SNAPPY_CHUNK_SIZE {
+                            return None;
+                        }
+                        body.to_vec()
+                    };
+                    let expected = crc32c::crc32c(&output).rotate_right(15).wrapping_add(0xa282ead8);
+                    if crc != expected {
+                        return None;
+                    }
+                    decoded.extend_from_slice(&output);
+                }
+                0xff if chunk == b"sNaPpY" => {}
+                0x80..=0xfe => {}
+                _ => return None,
+            }
+        }
+        Some(decoded)
+    }
+
+    /// Decode `data` for `path` and `account_id` with `account_key`, returning bytes or frame fallback.
     fn decrypt_content(
         path: &str, account_id: &str, account_key: &[u8; 32], data: Vec<u8>,
     ) -> Result<Vec<u8>> {
         match Self::decrypt_envelope(account_key, &data) {
-            Ok(plaintext) => Ok(plaintext),
+            Ok(plaintext) => {
+                // ponytail: suffix rules assume stable filenames; format metadata can remove that limit.
+                if Self::should_skip_compress(path) {
+                    return Ok(plaintext);
+                }
+                // ponytail: frame errors return original bytes; format metadata is needed to distinguish corruption.
+                Ok(Self::decompress_content(&plaintext).unwrap_or(plaintext))
+            }
             Err(err) => {
                 if !crypto::is_encrypted(&data) {
                     // ponytail: retain plaintext fallback until existing files are migrated.
@@ -370,7 +488,8 @@ impl FileSystem for EncryptionWrappedFS {
         let data_iv: [u8; 12] = rand::random();
         let key_iv: [u8; 12] = rand::random();
 
-        let ct = crypto::aes_gcm_encrypt(&file_key, &data_iv, data)?;
+        let compressed = Self::compress_content(path, data)?;
+        let ct = crypto::aes_gcm_encrypt(&file_key, &data_iv, compressed.as_deref().unwrap_or(data))?;
         let enc_key = crypto::aes_gcm_encrypt(&account_key, &key_iv, &file_key)?;
         let envelope = crypto::build_envelope(self.provider_type, &enc_key, &key_iv, &data_iv, &ct);
         let temp_root = Self::encrypted_temp_root(path);
@@ -765,6 +884,99 @@ mod tests {
 
     fn ctx(account: &str) -> Arc<FsContextInner> {
         Arc::new(FsContextInner::new(account))
+    }
+
+    /// Verify native framed storage, suffix exclusions, slicing and grep; return no value.
+    #[tokio::test]
+    async fn snappy_compression_preserves_content() {
+        let inner = memfs_stack().await;
+        let manager = memfs_pathlock_manager(inner.clone()).await;
+        let enc = EncryptionWrappedFS::new(
+            inner.clone(), [9u8; 32], crypto::PROVIDER_LOCAL, manager, "/mem".to_string(),
+        );
+        let text = b"# title\n".repeat(20000);
+        let binary = vec![0xff; 4096];
+        let incompressible: Vec<u8> = (0..=255).collect();
+        let key = crypto::hkdf_sha256(&[9u8; 32], b"t");
+        let magic = b"\xff\x06\x00\x00sNaPpY";
+        FS_CTX.scope(ctx("t"), async {
+            for (path, data, compressed) in [
+                ("/mem/note.md", text.as_slice(), true),
+                ("/mem/bytes.MD", binary.as_slice(), true),
+                ("/mem/note.txt", text.as_slice(), true),
+                ("/mem/note.json", text.as_slice(), true), ("/mem/unknown.custom", text.as_slice(), true),
+                ("/mem/image.PNG", text.as_slice(), false), ("/mem/audio.mp3", text.as_slice(), false),
+                ("/mem/video.MP4", text.as_slice(), false), ("/mem/archive.ZIP", text.as_slice(), false),
+                ("/mem/archive.gz", text.as_slice(), false), ("/mem/archive.bz2", text.as_slice(), false),
+                ("/mem/archive.7z", text.as_slice(), false), ("/mem/archive.rar", text.as_slice(), false),
+                ("/mem/archive.xz", text.as_slice(), false), ("/mem/archive.tar", text.as_slice(), false),
+                ("/mem/archive.lz4", text.as_slice(), false), ("/mem/archive.zst", text.as_slice(), false),
+                ("/mem/archive.zstd", text.as_slice(), false), ("/mem/archive.SNAPPY", text.as_slice(), false),
+                ("/mem/archive.SZ", text.as_slice(), false), ("/mem/package.cab", text.as_slice(), false),
+                ("/mem/package.deb", text.as_slice(), false), ("/mem/package.rpm", text.as_slice(), false),
+                ("/mem/archive.gzip", text.as_slice(), false), ("/mem/archive.bzip2", text.as_slice(), false),
+                ("/mem/random.md", incompressible.as_slice(), false),
+                ("/mem/short.md", b"x".as_slice(), false), ("/mem/empty.md", b"".as_slice(), false),
+            ] {
+                let written = enc.write(path, data, 0, WriteFlag::Create).await.unwrap();
+                let raw = inner.read(path, 0, 0).await.unwrap();
+                assert_eq!(written, raw.len() as u64);
+                let payload = EncryptionWrappedFS::decrypt_envelope(&key, &raw).unwrap();
+                assert_eq!(payload.starts_with(magic), compressed, "{path}");
+                if compressed {
+                    assert!(payload.len() < data.len());
+                } else {
+                    assert_eq!(payload, data);
+                }
+                assert_eq!(enc.read(path, 0, 0).await.unwrap(), data);
+            }
+            assert_eq!(enc.read("/mem/note.md", 2, 5).await.unwrap(), b"title");
+            let matches = enc.grep("/mem/note.md", "title", GrepOptions::default()).await.unwrap();
+            assert_eq!(matches.count, 20000);
+            assert_eq!(matches.matches[0].content, "# title");
+            assert_eq!(matches.matches[0].size, text.len() as u64);
+            enc.rename("/mem/note.md", "/mem/renamed.txt").await.unwrap();
+            assert_eq!(enc.read("/mem/renamed.txt", 0, 0).await.unwrap(), text);
+        }).await;
+    }
+
+    /// Decode hand-checked official frames and preserve malformed or legacy bytes; return no value.
+    #[test]
+    fn snappy_reads_official_frames_and_preserves_invalid_content() {
+        // CRC32C("123456789") = 0xe3069283, masked = 0xc78ab0e5.
+        let raw_frame = b"\xff\x06\x00\x00sNaPpY\x01\x0d\x00\x00\xe5\xb0\x8a\xc7123456789";
+        // Native raw block: decoded length 9, literal tag 0x20, then nine literal bytes.
+        let compressed_frame = b"\xff\x06\x00\x00sNaPpY\x00\x0f\x00\x00\xe5\xb0\x8a\xc7\x09\x20123456789";
+        let key = [7u8; 32];
+        let enc_key = crypto::aes_gcm_encrypt(&key, &[0; 12], &key).unwrap();
+        let mut damaged_crc = raw_frame.to_vec();
+        damaged_crc[14] ^= 1;
+        let mut unsupported = raw_frame.to_vec();
+        unsupported[10] = 2;
+        let mut oversized = b"\xff\x06\x00\x00sNaPpY\x00\x07\x00\x00\x00\x00\x00\x00".to_vec();
+        oversized.extend_from_slice(&[0x81, 0x80, 0x04]); // Declares 65537 decoded bytes.
+        let mut skippable = raw_frame[..10].to_vec();
+        skippable.extend_from_slice(b"\x80\x03\x00\x00abc");
+        skippable.extend_from_slice(raw_frame);
+        let mut invalid_identifier = raw_frame.to_vec();
+        invalid_identifier.extend_from_slice(b"\xff\x06\x00\x00sNaPpX");
+        for (path, payload, expected) in [
+            ("raw.md", raw_frame.as_slice(), b"123456789".as_slice()),
+            ("compressed.txt", compressed_frame.as_slice(), b"123456789".as_slice()),
+            ("skippable.md", skippable.as_slice(), b"123456789".as_slice()),
+            ("old.md", b"old".as_slice(), b"old".as_slice()),
+            ("raw.snappy", raw_frame.as_slice(), raw_frame.as_slice()),
+            ("bad.md", &raw_frame[..11], &raw_frame[..11]),
+            ("truncated.md", &raw_frame[..raw_frame.len() - 1], &raw_frame[..raw_frame.len() - 1]),
+            ("crc.md", damaged_crc.as_slice(), damaged_crc.as_slice()),
+            ("type.md", unsupported.as_slice(), unsupported.as_slice()),
+            ("oversized.md", oversized.as_slice(), oversized.as_slice()),
+            ("identifier.md", invalid_identifier.as_slice(), invalid_identifier.as_slice()),
+        ] {
+            let ct = crypto::aes_gcm_encrypt(&key, &[0; 12], payload).unwrap();
+            let raw = crypto::build_envelope(crypto::PROVIDER_LOCAL, &enc_key, &[0; 12], &[0; 12], &ct);
+            assert_eq!(EncryptionWrappedFS::decrypt_content(path, "t", &key, raw).unwrap(), expected, "{path}");
+        }
     }
 
     #[tokio::test]
