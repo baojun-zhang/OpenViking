@@ -133,12 +133,51 @@ impl EncryptionWrappedFS {
         crypto::aes_gcm_decrypt(&file_key, data_iv, ct)
     }
 
-    /// Decode `data` for `path` and `account_id` with `account_key`, returning readable bytes.
+    /// Check `path` without I/O, returning whether compression should be skipped.
+    fn should_skip_compress(path: &str) -> bool {
+        let ext = std::path::Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        if ["lz4", "zst", "zstd", "snappy", "sz", "cab", "deb", "rpm", "gzip", "bzip2"]
+            .iter().any(|skip| ext.eq_ignore_ascii_case(skip))
+        {
+            return true;
+        }
+        mime_guess::from_ext(ext).iter().any(|mime| {
+            matches!(mime.type_().as_str(), "image" | "audio" | "video")
+                || matches!(
+                    mime.essence_str(),
+                    "application/zip" | "application/gzip" | "application/x-gzip"
+                        | "application/x-bzip2" | "application/x-7z-compressed"
+                        | "application/x-rar-compressed" | "application/x-xz"
+                        | "application/x-tar" | "application/x-compressed"
+                )
+        })
+    }
+
+    /// Encode eligible `data` for `path` at level 1, returning a frame only when it saves bytes.
+    fn compress_content(path: &str, data: &[u8]) -> Result<Option<Vec<u8>>> {
+        if Self::should_skip_compress(path) {
+            return Ok(None);
+        }
+        let compressed = zstd::stream::encode_all(data, 1)
+            .map_err(|err| Error::internal(format!("Zstd compression failed: {err}")))?;
+        Ok((compressed.len() < data.len()).then_some(compressed))
+    }
+
+    /// Decode `data` for `path` and `account_id` with `account_key`, returning bytes or Zstd fallback.
     fn decrypt_content(
         path: &str, account_id: &str, account_key: &[u8; 32], data: Vec<u8>,
     ) -> Result<Vec<u8>> {
         match Self::decrypt_envelope(account_key, &data) {
-            Ok(plaintext) => Ok(plaintext),
+            Ok(plaintext) => {
+                // ponytail: suffix rules assume stable filenames; format metadata can remove that limit.
+                if Self::should_skip_compress(path)
+                    || !plaintext.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+                {
+                    return Ok(plaintext);
+                }
+                // ponytail: invalid frames retain bytes; format metadata is needed to distinguish corruption.
+                Ok(zstd::stream::decode_all(plaintext.as_slice()).unwrap_or(plaintext))
+            }
             Err(err) => {
                 if !crypto::is_encrypted(&data) {
                     // ponytail: retain plaintext fallback until existing files are migrated.
@@ -370,7 +409,8 @@ impl FileSystem for EncryptionWrappedFS {
         let data_iv: [u8; 12] = rand::random();
         let key_iv: [u8; 12] = rand::random();
 
-        let ct = crypto::aes_gcm_encrypt(&file_key, &data_iv, data)?;
+        let compressed = Self::compress_content(path, data)?;
+        let ct = crypto::aes_gcm_encrypt(&file_key, &data_iv, compressed.as_deref().unwrap_or(data))?;
         let enc_key = crypto::aes_gcm_encrypt(&account_key, &key_iv, &file_key)?;
         let envelope = crypto::build_envelope(self.provider_type, &enc_key, &key_iv, &data_iv, &ct);
         let temp_root = Self::encrypted_temp_root(path);
@@ -765,6 +805,161 @@ mod tests {
 
     fn ctx(account: &str) -> Arc<FsContextInner> {
         Arc::new(FsContextInner::new(account))
+    }
+
+    /// Verify encrypted memfs stores a Zstd frame and roundtrips; no parameters or return value.
+    #[tokio::test]
+    async fn zstd_storage_uses_standard_frame() {
+        let inner = memfs_stack().await;
+        let manager = memfs_pathlock_manager(inner.clone()).await;
+        let enc = EncryptionWrappedFS::new(
+            inner.clone(), [9u8; 32], crypto::PROVIDER_LOCAL, manager, "/mem".to_string(),
+        );
+        let data = b"# title\n".repeat(1024);
+        let key = crypto::hkdf_sha256(&[9u8; 32], b"t");
+        FS_CTX.scope(ctx("t"), async {
+            enc.write("/mem/note.md", &data, 0, WriteFlag::Create).await.unwrap();
+            let raw = inner.read("/mem/note.md", 0, 0).await.unwrap();
+            assert!(crypto::is_encrypted(&raw), "storage must keep the OVE1 envelope");
+            let payload = EncryptionWrappedFS::decrypt_envelope(&key, &raw).unwrap();
+            assert!(
+                payload.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
+                "compressible stored payload must be a standard Zstd frame",
+            );
+            assert!(payload.len() < data.len());
+            assert_eq!(payload, zstd::stream::encode_all(data.as_slice(), 1).unwrap());
+            assert_eq!(zstd::stream::decode_all(payload.as_slice()).unwrap(), data);
+            assert_eq!(enc.read("/mem/note.md", 0, 0).await.unwrap(), data);
+            assert_eq!(enc.read("/mem/note.md", 2, 5).await.unwrap(), b"title");
+            assert_eq!(enc.read("/mem/note.md", 8, 0).await.unwrap(), &data[8..]);
+            assert!(enc.read("/mem/note.md", data.len() as u64, 0).await.unwrap().is_empty());
+            let matches = enc.grep("/mem/note.md", "title", GrepOptions::default()).await.unwrap();
+            assert_eq!(matches.count, 1024);
+            assert_eq!(matches.matches[0].content, "# title");
+            assert_eq!(matches.matches[0].size, data.len() as u64);
+            enc.rename("/mem/note.md", "/mem/note.txt").await.unwrap();
+            assert_eq!(inner.read("/mem/note.txt", 0, 0).await.unwrap(), raw);
+            assert_eq!(enc.read("/mem/note.txt", 0, 0).await.unwrap(), data);
+            let matches = enc.grep("/mem/note.txt", "title", GrepOptions::default()).await.unwrap();
+            assert_eq!(matches.count, 1024);
+        }).await;
+    }
+
+    /// Verify explicit level 1 differs from the default and decodes; no parameters or return value.
+    #[test]
+    fn zstd_level_one_matches_native_encoder() {
+        let data = (0..4096).map(|i| format!("section {:03}: # title {:04}\n", i % 113, i))
+            .collect::<String>().into_bytes();
+        let expected = zstd::stream::encode_all(data.as_slice(), 1).unwrap();
+        assert_ne!(expected, zstd::stream::encode_all(data.as_slice(), 0).unwrap());
+        let frame = EncryptionWrappedFS::compress_content("note.txt", &data).unwrap().unwrap();
+        assert_eq!(frame, expected);
+        assert_eq!(zstd::stream::decode_all(frame.as_slice()).unwrap(), data);
+    }
+
+    /// Verify storage eligibility, skips and size savings; no parameters or return value.
+    #[tokio::test]
+    async fn zstd_storage_preserves_eligibility() {
+        use rand::{RngCore, SeedableRng};
+
+        let inner = memfs_stack().await;
+        let manager = memfs_pathlock_manager(inner.clone()).await;
+        let enc = EncryptionWrappedFS::new(
+            inner.clone(), [9u8; 32], crypto::PROVIDER_LOCAL, manager, "/mem".to_string(),
+        );
+        let text = b"# title\n".repeat(1024);
+        let binary = vec![0xff; 4096];
+        let mut noisy = vec![0; 4096];
+        rand::rngs::StdRng::seed_from_u64(1).fill_bytes(&mut noisy);
+        assert!(zstd::stream::encode_all(noisy.as_slice(), 1).unwrap().len() >= noisy.len());
+        let key = crypto::hkdf_sha256(&[9u8; 32], b"t");
+        FS_CTX.scope(ctx("t"), async {
+            for (path, data, compressed) in [
+                ("/mem/note.md", text.as_slice(), true),
+                ("/mem/binary.MD", binary.as_slice(), true),
+                ("/mem/note.txt", text.as_slice(), true),
+                ("/mem/note.json", text.as_slice(), true),
+                ("/mem/unknown.custom", text.as_slice(), true),
+                ("/mem/no_extension", text.as_slice(), true),
+                ("/mem/short.md", b"x".as_slice(), false),
+                ("/mem/empty.md", b"".as_slice(), false),
+                ("/mem/noisy.bin", noisy.as_slice(), false),
+            ] {
+                enc.write(path, data, 0, WriteFlag::Create).await.unwrap();
+                let raw = inner.read(path, 0, 0).await.unwrap();
+                let payload = EncryptionWrappedFS::decrypt_envelope(&key, &raw).unwrap();
+                assert_eq!(payload.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]), compressed, "{path}");
+                if compressed {
+                    assert!(payload.len() < data.len(), "{path}");
+                } else {
+                    assert_eq!(payload, data, "{path}");
+                }
+                assert_eq!(enc.read(path, 0, 0).await.unwrap(), data, "{path}");
+            }
+            for ext in [
+                "png", "mp3", "mp4", "zip", "gz", "bz2", "7z", "rar", "xz", "tar",
+                "lz4", "zst", "zstd", "snappy", "sz", "cab", "deb", "rpm", "gzip", "bzip2",
+            ] {
+                for ext in [ext.to_string(), ext.to_ascii_uppercase()] {
+                    let path = format!("/mem/skip.{ext}");
+                    assert!(EncryptionWrappedFS::should_skip_compress(&path), "{path}");
+                    enc.write(&path, &text, 0, WriteFlag::Create).await.unwrap();
+                    let raw = inner.read(&path, 0, 0).await.unwrap();
+                    assert_eq!(EncryptionWrappedFS::decrypt_envelope(&key, &raw).unwrap(), text, "{path}");
+                    assert_eq!(enc.read(&path, 0, 0).await.unwrap(), text, "{path}");
+                }
+            }
+        }).await;
+    }
+
+    /// Verify legacy bytes, invalid frames and authentication fallback; no parameters or return value.
+    #[tokio::test]
+    async fn zstd_storage_preserves_legacy_and_invalid_frames() {
+        let inner = memfs_stack().await;
+        let manager = memfs_pathlock_manager(inner.clone()).await;
+        let enc = EncryptionWrappedFS::new(
+            inner.clone(), [9u8; 32], crypto::PROVIDER_LOCAL, manager, "/mem".to_string(),
+        );
+        let key = crypto::hkdf_sha256(&[9u8; 32], b"t");
+        let text = b"native frame\n".repeat(1024);
+        let frame = zstd::stream::encode_all(text.as_slice(), 1).unwrap();
+        let mut trailing = frame.clone();
+        trailing.extend_from_slice(b"invalid trailing bytes");
+        let enc_key = crypto::aes_gcm_encrypt(&key, &[0; 12], &key).unwrap();
+        FS_CTX.scope(ctx("t"), async {
+            for (name, payload, expected) in [
+                ("native.md", frame.as_slice(), text.as_slice()),
+                ("legacy.md", b"legacy content".as_slice(), b"legacy content".as_slice()),
+                ("empty.md", b"".as_slice(), b"".as_slice()),
+                ("skippable.md", b"\x50\x2a\x4d\x18\0\0\0\0".as_slice(), b"\x50\x2a\x4d\x18\0\0\0\0".as_slice()),
+                ("invalid.md", b"\x28\xb5\x2f\xfdinvalid".as_slice(), b"\x28\xb5\x2f\xfdinvalid".as_slice()),
+                ("header.md", &frame[..3], &frame[..3]),
+                ("truncated.md", &frame[..frame.len() - 1], &frame[..frame.len() - 1]),
+                ("trailing.md", trailing.as_slice(), trailing.as_slice()),
+                ("skip.ZST", frame.as_slice(), frame.as_slice()),
+                ("skip.PNG", frame.as_slice(), frame.as_slice()),
+                ("skip.SnApPy", frame.as_slice(), frame.as_slice()),
+                ("skip.SZ", frame.as_slice(), frame.as_slice()),
+            ] {
+                let path = format!("/mem/{name}");
+                let ct = crypto::aes_gcm_encrypt(&key, &[0; 12], payload).unwrap();
+                let raw = crypto::build_envelope(crypto::PROVIDER_LOCAL, &enc_key, &[0; 12], &[0; 12], &ct);
+                inner.write(&path, &raw, 0, WriteFlag::Create).await.unwrap();
+                assert_eq!(enc.read(&path, 0, 0).await.unwrap(), expected, "{path}");
+            }
+            for payload in [b"legacy plaintext".as_slice(), frame.as_slice(), &frame[..3]] {
+                inner.write("/mem/plain.md", payload, 0, WriteFlag::Create).await.unwrap();
+                assert_eq!(enc.read("/mem/plain.md", 0, 0).await.unwrap(), payload);
+            }
+            let matches = enc.grep("/mem/legacy.md", "legacy", GrepOptions::default()).await.unwrap();
+            assert_eq!(matches.count, 1);
+            assert_eq!(matches.matches[0].content, "legacy content");
+            let mut raw = inner.read("/mem/native.md", 0, 0).await.unwrap();
+            let last = raw.len() - 1;
+            raw[last] ^= 1;
+            inner.write("/mem/tampered.md", &raw, 0, WriteFlag::Create).await.unwrap();
+            assert!(enc.read("/mem/tampered.md", 0, 0).await.is_err());
+        }).await;
     }
 
     #[tokio::test]
