@@ -1660,7 +1660,7 @@ Connector 导入没有本地 Work，其 Task 会成为 failed，再结算 Watch 
 
 | 参数 | 类型 | 说明 | 默认值 |
 |------|------|------|--------|
-| `backend` | str | `"local"`、`"local_to_nas"`、`"s3"` 或 `"memory"`。`"local_to_nas"` 挂载与 `"local"` 相同的本地目录，并为 grep 额外启用并行目录遍历——适用于单文件 I/O 延迟占主导的本地挂载 NAS 卷 | `"local"` |
+| `backend` | str | `"local"`、`"local_to_nas"`、`"s3"` 或 `"memory"`。NAS 挂载目录选择 `"local_to_nas"`。挂载与 `"local"` 相同的本地目录，并启用并行 grep 和 `ls`/`read_dir` 的目录项属性读取。 | `"local"` |
 | `timeout` | float | 请求超时时间（秒） | `10.0` |
 | `backups` | object | 多写存储配置。配置后顶层 `backend` 作为 primary，`backups.items[]` 作为 backup | `null` |
 | `coordination` | object | Watch 选主和语义任务 revision | `{"provider":"memory"}` |

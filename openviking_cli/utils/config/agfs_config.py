@@ -463,8 +463,9 @@ class AGFSConfig(BaseModel):
         default="local",
         description=(
             "RAGFS storage backend: 'local' | 'local_to_nas' | 's3' | 'memory'. "
-            "'local_to_nas' mounts the same local directory as 'local' but enables "
-            "parallel directory grep for NAS-backed volumes."
+            "'local_to_nas' mounts the same local directory as 'local'. "
+            "Use it for mounted NAS volumes. It enables parallel grep and "
+            "directory-entry metadata reads (ls/read_dir)."
         ),
     )
 
